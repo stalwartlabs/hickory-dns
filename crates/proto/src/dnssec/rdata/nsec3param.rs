@@ -115,6 +115,22 @@ impl NSEC3PARAM {
         })
     }
 
+    /// Builds the record from parts whose salt is already known to fit in a single length byte,
+    /// such as decoded fields or the parameters of an NSEC3 record.
+    pub(crate) fn from_checked_parts(
+        hash_algorithm: Nsec3HashAlgorithm,
+        opt_out: bool,
+        iterations: u16,
+        salt: Vec<u8>,
+    ) -> Self {
+        Self {
+            hash_algorithm,
+            opt_out,
+            iterations,
+            salt,
+        }
+    }
+
     /// Constructs a new NSEC3PARAM RData for use in a Resource Record
     #[deprecated(since = "0.26.4", note = "use `try_new()` instead")]
     pub fn new(
