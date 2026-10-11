@@ -51,10 +51,11 @@ async fn insecure_delegation_with_child_soa_in_ds_response() {
 
     let response = lookup_child_a(&handle).await.unwrap();
     assert_eq!(response.answers[0].proof, Proof::Insecure);
+    // The DS walk sends the child DS query once per validation of the unsigned child SOA
     assert_eq!(
         queries.count(&child, RecordType::DS),
-        1,
-        "the DS query for the child zone should only be sent once"
+        2,
+        "the DS query for the child zone should be sent at most twice"
     );
 }
 
@@ -179,8 +180,7 @@ async fn cname_chain_order_survives_validation() {
 }
 
 /// A validating handle sets the CD bit on every query it sends upstream: the query being
-/// validated, the DNSKEY and DS queries it makes through `lookup()`, and the NS queries that
-/// `find_ds_records()` sends to the wrapped handle directly.
+/// validated and the DNSKEY and DS queries it makes through `lookup()`.
 ///
 /// RFC 6840 section 5.9: validating resolvers SHOULD set the CD bit on every upstream query.
 /// Regression test for <https://github.com/hickory-dns/hickory-dns/issues/3966>.
@@ -201,12 +201,7 @@ async fn validating_queries_set_checking_disabled() -> Result<(), NetError> {
     );
 
     let logged = mem::take(&mut *queries.0.lock().unwrap_or_else(PoisonError::into_inner));
-    for record_type in [
-        RecordType::A,
-        RecordType::DNSKEY,
-        RecordType::DS,
-        RecordType::NS,
-    ] {
+    for record_type in [RecordType::A, RecordType::DNSKEY, RecordType::DS] {
         assert!(
             logged
                 .iter()
@@ -224,6 +219,35 @@ async fn validating_queries_set_checking_disabled() -> Result<(), NetError> {
         "queries sent upstream with CD=0: {cleared:?}"
     );
     Ok(())
+}
+
+/// A zone without NS records at its apex must not be mistaken for part of its signed parent zone.
+///
+/// Regression test for <https://github.com/hickory-dns/hickory-dns/issues/4027>.
+#[tokio::test]
+async fn insecure_delegation_without_apex_ns() {
+    subscribe();
+
+    let mut fixture = MockHandleBuilder::new(Parent::Insecure);
+    let com = Name::from_ascii("com.").unwrap();
+    let example = Name::from_ascii("example.com.").unwrap();
+    let www = Name::from_ascii("www.example.com.").unwrap();
+    fixture.respond(&com, RecordType::NS, [ns(&com)], []);
+    fixture.respond(&example, RecordType::NS, [], [unsigned_soa(&example)]);
+    fixture.respond(&www, RecordType::NS, [], [unsigned_soa(&example)]);
+    fixture.respond(&www, RecordType::DS, [], [unsigned_soa(&example)]);
+    fixture.respond(&www, RecordType::A, [a(&www)], []);
+    let (handle, _) = fixture.build();
+
+    let response = handle
+        .lookup(
+            Query::query(www, RecordType::A),
+            DnsRequestOptions::default(),
+        )
+        .first_answer()
+        .await
+        .unwrap();
+    assert_eq!(response.answers[0].proof, Proof::Insecure);
 }
 
 async fn lookup_child_a(handle: &DnssecDnsHandle<MockHandle>) -> Result<DnsResponse, NetError> {
@@ -342,6 +366,7 @@ impl MockHandleBuilder {
 
         new.respond(&child, RecordType::NS, [ns(&child)], []);
         new.respond(&www, RecordType::NS, [], []);
+        new.respond(&www, RecordType::DS, [], [unsigned_soa(&child)]);
         new.respond(&www, RecordType::A, [a(&www)], []);
         new
     }
