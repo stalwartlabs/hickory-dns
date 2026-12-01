@@ -169,11 +169,12 @@ impl<P: ConnectionProvider> DnsHandle for NameServerPool<P> {
                 } else {
                     debug!(%query, "creating new shared lookup");
 
+                    let finished_requests = active_requests.clone();
+                    let finished_key = key.clone();
                     let lookup = async move {
-                        match state.try_send(request).await {
-                            Ok(response) => Some(Ok(response)),
-                            Err(e) => Some(Err(e)),
-                        }
+                        let result = state.try_send(request).await;
+                        finished_requests.lock().remove(&finished_key);
+                        Some(result)
                     }
                     .boxed()
                     .shared();
@@ -184,8 +185,9 @@ impl<P: ConnectionProvider> DnsHandle for NameServerPool<P> {
                 }
             };
 
-            // Only the creator removes the key so that the entry is not
-            // removed prematurely by a waiter task.  Using a guard ensures
+            // The shared future removes the key as soon as the lookup
+            // finishes, before any task sees the result, so a finished lookup
+            // is never handed out again. The creator also holds a guard so
             // the entry is removed even if `lookup.await` panics, which
             // would otherwise leave a poisoned `SharedLookup` in the map and
             // cause every subsequent request for the same key to also panic.
@@ -2531,5 +2533,49 @@ mod tests {
             total_queries <= 3,
             "total queries across all servers should be bounded, got {total_queries}"
         );
+    }
+
+    /// A waiter that drives a shared lookup to completion must find the key
+    /// gone, even while the creator task has not run again. Otherwise every
+    /// retry is handed the finished lookup and spins without yielding.
+    #[tokio::test]
+    async fn test_finished_shared_lookup_is_not_reused() {
+        subscribe();
+
+        let server_ip = IpAddr::from([10, 0, 0, 1]);
+        let query_name = Name::from_str("example.com.").unwrap();
+        let handler =
+            MockNetworkHandler::new(vec![MockRecord::a(server_ip, &query_name, server_ip)]);
+        let provider = MockProvider::new(handler);
+
+        let opts = ResolverOpts {
+            num_concurrent_reqs: 1,
+            server_ordering_strategy: ServerOrderingStrategy::UserProvidedOrder,
+            ..ResolverOpts::default()
+        };
+        let pool = NameServerPool::from_nameservers(
+            vec![Arc::new(NameServer::new(
+                [].into_iter(),
+                NameServerConfig::udp(server_ip),
+                &opts,
+                provider,
+            ))],
+            Arc::new(PoolContext::new(opts, TlsConfig::new().unwrap())),
+        );
+
+        let query = Query::query(query_name, RecordType::A);
+        let mut creator = pool.lookup(query.clone(), DnsRequestOptions::default());
+        assert!(futures_util::poll!(creator.next()).is_pending());
+        assert_eq!(pool.active_requests.lock().len(), 1);
+
+        let mut waiter = pool.lookup(query, DnsRequestOptions::default());
+        let response = waiter.next().await.expect("stream ended");
+        assert!(response.is_ok(), "lookup failed: {response:?}");
+
+        assert!(
+            pool.active_requests.lock().is_empty(),
+            "finished shared lookup left in active_requests"
+        );
+        drop(creator);
     }
 }

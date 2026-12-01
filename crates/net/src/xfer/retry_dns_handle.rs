@@ -92,8 +92,6 @@ impl<H: DnsHandle> Stream for RetrySendStream<H> {
                     | err @ NetError::Dns(DnsError::NoRecordsFound(_))
                     | err @ NetError::Dns(DnsError::DnssecBogus),
                 ) => return Poll::Ready(Some(Err(err))),
-                // Don't count `Busy` as an attempt
-                (_, NetError::Busy) => {}
                 // Try again and count this as one attempt
                 (_, _) => self.remaining_attempts -= 1,
             }
@@ -162,6 +160,42 @@ mod test {
         let test1 = DnsRequest::from(Message::query());
         let result = block_on(handle.send(test1).first_answer()).expect("should have succeeded");
         assert_eq!(result.id, 1); // this is checking the number of iterations the TestClient ran
+    }
+
+    #[derive(Clone)]
+    struct BusyClient {
+        sends: Arc<AtomicU16>,
+    }
+
+    impl DnsHandle for BusyClient {
+        type Response = Box<dyn Stream<Item = Result<DnsResponse, NetError>> + Send + Unpin>;
+        type Runtime = TokioRuntimeProvider;
+
+        fn send(&self, _: DnsRequest) -> Self::Response {
+            self.sends.fetch_add(1, Ordering::SeqCst);
+            Box::new(once(err(NetError::Busy)))
+        }
+    }
+
+    /// A handle that always answers `Busy` must use up the attempts instead of
+    /// being resent forever within one poll.
+    #[test]
+    fn test_busy_counts_as_attempt() {
+        subscribe();
+        let sends = Arc::new(AtomicU16::new(0));
+        let handle = RetryDnsHandle::new(
+            BusyClient {
+                sends: sends.clone(),
+            },
+            2,
+        );
+        let result = block_on(
+            handle
+                .send(DnsRequest::from(Message::query()))
+                .first_answer(),
+        );
+        assert!(matches!(result, Err(NetError::Busy)), "got {result:?}");
+        assert_eq!(sends.load(Ordering::SeqCst), 3);
     }
 
     #[test]
