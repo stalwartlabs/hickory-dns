@@ -61,21 +61,26 @@ impl TBS {
         input: &SigInput,
         records: impl Iterator<Item = &'a Record>,
     ) -> ProtoResult<Self> {
-        // TODO: change this to a BTreeSet so that it's preordered, no sort necessary
-        let mut rrset = Vec::new();
-
-        // collect only the records for this rrset
-        for record in records {
-            if dns_class == record.dns_class
-                && input.type_covered == record.record_type()
-                && name == &record.name
-            {
-                rrset.push(record);
+        let mut rdata_buf = Vec::new();
+        let mut rdata_spans = Vec::new();
+        {
+            let mut rdata_encoder = BinEncoder::new(&mut rdata_buf);
+            rdata_encoder.set_canonical_form(true);
+            rdata_encoder.set_name_encoding(NameEncoding::Uncompressed);
+            for record in records.filter(|record| {
+                dns_class == record.dns_class
+                    && input.type_covered == record.record_type()
+                    && name == &record.name
+            }) {
+                let start = rdata_encoder.offset();
+                record.data.emit(&mut rdata_encoder)?;
+                rdata_spans.push(start..rdata_encoder.offset());
             }
         }
 
-        // put records in canonical order
-        rrset.sort();
+        rdata_spans
+            .sort_unstable_by(|a, b| rdata_buf.get(a.clone()).cmp(&rdata_buf.get(b.clone())));
+        rdata_spans.dedup_by(|a, b| rdata_buf.get(a.clone()) == rdata_buf.get(b.clone()));
 
         let name = determine_name(name, input.num_labels)?;
 
@@ -99,7 +104,10 @@ impl TBS {
         input.emit(&mut encoder)?;
 
         // construct the rrset signing data
-        for record in rrset {
+        for rdata in rdata_spans
+            .into_iter()
+            .filter_map(|span| rdata_buf.get(span))
+        {
             //             RR(i) = name | type | class | OrigTTL | RDATA length | RDATA
             //
             //                name is calculated according to the function in the RFC 4035
@@ -118,15 +126,11 @@ impl TBS {
             //                OrigTTL is the value from the RRSIG Original TTL field
             encoder.emit_u32(input.original_ttl)?;
             //
-            //                RDATA length
-            let rdata_length_place = encoder.place::<u16>()?;
-            //
-            //                All names in the RDATA field are in canonical form (set above)
-            record.data.emit(&mut encoder)?;
-
-            let length = u16::try_from(encoder.len_since_place(&rdata_length_place))
+            //                RDATA length and RDATA, already in canonical form and order
+            let rdata_length = u16::try_from(rdata.len())
                 .map_err(|_| ProtoError::from("RDATA length exceeds u16::MAX"))?;
-            rdata_length_place.replace(&mut encoder, length)?;
+            encoder.emit_u16(rdata_length)?;
+            encoder.emit_vec(rdata)?;
         }
 
         Ok(Self(buf))
@@ -207,4 +211,66 @@ fn determine_name(name: &Name, num_labels: u8) -> Result<Name, ProtoError> {
     //                   RRset.
 
     Err(format!("could not determine name from {name}").into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        dnssec::Algorithm,
+        rr::{RData, RecordType, SerialNumber, rdata::MX},
+    };
+
+    fn mx_tbs(exchanges: &[&str]) -> TBS {
+        let origin = Name::from_ascii("tcs.com.").unwrap();
+        let input = SigInput {
+            type_covered: RecordType::MX,
+            algorithm: Algorithm::RSASHA256,
+            num_labels: origin.num_labels(),
+            original_ttl: 300,
+            sig_expiration: SerialNumber(5),
+            sig_inception: SerialNumber(0),
+            key_tag: 58213,
+            signer_name: origin.clone(),
+        };
+        let rrset = exchanges
+            .iter()
+            .map(|exchange| {
+                Record::from_rdata(
+                    origin.clone(),
+                    300,
+                    RData::MX(MX::new(10, Name::from_ascii(exchange).unwrap())),
+                )
+            })
+            .collect::<Vec<_>>();
+        TBS::from_input(&origin, DNSClass::IN, &input, rrset.iter()).unwrap()
+    }
+
+    // RDATA names differing only in case sort by their lowercased canonical form (RFC 4034 6.3)
+    #[test]
+    fn test_canonical_order_ignores_rdata_name_case() {
+        let mixed = mx_tbs(&[
+            "inblrg01.tcs.com.",
+            "Inblrg04.tcs.com.",
+            "inblrg03.tcs.com.",
+        ]);
+        let lower = mx_tbs(&[
+            "inblrg01.tcs.com.",
+            "inblrg03.tcs.com.",
+            "inblrg04.tcs.com.",
+        ]);
+        assert_eq!(mixed.as_ref(), lower.as_ref());
+    }
+
+    // records with identical canonical RDATA are signed once (RFC 4034 6.3)
+    #[test]
+    fn test_canonical_rrset_drops_duplicates() {
+        let duplicated = mx_tbs(&[
+            "inblrg03.tcs.com.",
+            "Inblrg01.tcs.com.",
+            "inblrg01.tcs.com.",
+        ]);
+        let unique = mx_tbs(&["inblrg01.tcs.com.", "inblrg03.tcs.com."]);
+        assert_eq!(duplicated.as_ref(), unique.as_ref());
+    }
 }
